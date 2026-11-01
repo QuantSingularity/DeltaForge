@@ -86,16 +86,16 @@ DeltaForge/
 
 ## Technology Stack
 
-| Area           | Technology                                                                           |
-| :------------- | :----------------------------------------------------------------------------------- |
-| Trading core   | Python 3.12, FastAPI, ccxt, pandas, NumPy                                            |
-| AI / scoring   | A hand-implemented logistic-regression scorer (NumPy only, no scikit-learn)          |
-| Auth           | Python stdlib only: PBKDF2-HMAC-SHA256, HMAC-signed tokens                           |
-| Forex          | MQL4 / MQL5 (MetaTrader Expert Advisors)                                             |
-| Web frontend   | React, Vite, Tailwind CSS, Recharts                                                  |
-| Infrastructure | Docker, Docker Compose, Kubernetes, Terraform (ECR, VPC, EKS)                        |
-| CI/CD          | GitHub Actions                                                                       |
-| Testing        | pytest (231 test functions, many parametrized, collecting to roughly 424 test cases) |
+| Area           | Technology                                                                                                                  |
+| :------------- | :-------------------------------------------------------------------------------------------------------------------------- |
+| Trading core   | Python 3.12, FastAPI, ccxt, pandas, NumPy                                                                                   |
+| AI / scoring   | A hand-implemented logistic-regression scorer (NumPy only, no scikit-learn)                                                 |
+| Auth           | Python stdlib only: PBKDF2-HMAC-SHA256, HMAC-signed tokens                                                                  |
+| Forex          | MQL4 / MQL5 (MetaTrader Expert Advisors)                                                                                    |
+| Web frontend   | React, Vite, Tailwind CSS, Recharts                                                                                         |
+| Infrastructure | Docker, Docker Compose, Kubernetes, Terraform (ECR, VPC, EKS)                                                               |
+| CI/CD          | GitHub Actions                                                                                                              |
+| Testing        | pytest (231 test functions, many parametrized, collecting to roughly 424 test cases); Vitest and Testing Library (frontend) |
 
 ## Architecture
 
@@ -198,7 +198,11 @@ Full docs are auto-generated at `/docs` once the API is running.
 ## Testing
 
 ```bash
+# Backend and AI models (from the repository root)
 pytest
+
+# Frontend (from frontend)
+npm test
 ```
 
 `pytest.ini` configures `PYTHONPATH`, so the suite runs from the repository root. It collects roughly 424 test cases from 231 test functions (many parametrized).
@@ -217,15 +221,33 @@ pytest
 
 The REST API and WebSocket were exercised end to end against a live server; the built frontend is served by the same FastAPI process that answers the API.
 
+### Frontend tests
+
+The dashboard has its own Vitest suite of 101 tests across 8 files, run with `npm test` from the `frontend` directory (`npm run test:coverage` adds a coverage report):
+
+| Test file                                            | Test count |
+| :--------------------------------------------------- | :--------- |
+| `src/lib/format.test.js` (display helpers)           | 31         |
+| `src/api/client.test.js` (REST client, auth, errors) | 22         |
+| `src/auth/AuthContext.test.jsx` (session, sign in)   | 11         |
+| `src/auth/ProtectedRoute.test.jsx` (route guard)     | 3          |
+| `src/auth/PublicOnlyRoute.test.jsx` (guest routes)   | 3          |
+| `src/pages/SignIn.test.jsx` (sign in form)           | 6          |
+| `src/pages/SignUp.test.jsx` (registration form)      | 7          |
+| `src/App.test.jsx` (routing and redirects)           | 18         |
+
+One of them (`surfaces a plain-text error body`) is marked as an expected failure: the API client reads error bodies with `res.json()` first, which consumes the body, so its `res.text()` fallback can never return the server's plain-text message.
+
 ## CI/CD Pipeline
 
-GitHub Actions (`.github/workflows/cicd.yml`) currently runs a single job on push and pull request:
+GitHub Actions (`.github/workflows/cicd.yml`) runs four jobs on push to `main` or `develop`, on pull requests to those branches, and on manual dispatch:
 
-| Job                 | What it does                                                                                                                                                        |
-| :------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Code Quality Checks | Python formatter checks (autoflake, black) and a repository-wide Prettier check (with a Solidity-aware plugin, though there are no Solidity files in this project). |
-
-There is currently no CI job that runs the pytest suite (231 test functions locally) or builds the frontend; both happen locally via `scripts/test.sh` and `scripts/build_frontend.sh`, but not automatically in CI.
+| Job                         | Depends on          | What it does                                                                                                                                                        |
+| :-------------------------- | :------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Code Quality Checks         | -                   | Python formatter checks (autoflake, black) and a repository-wide Prettier check (with a Solidity-aware plugin, though there are no Solidity files in this project). |
+| Backend Test & Build        | Code Quality Checks | Runs the backend pytest suite with coverage (uploaded as an artifact), then builds the backend Docker image, checks it runs as a non-root user and smoke tests it.  |
+| AI Models Test & Validation | Code Quality Checks | Byte-compiles the AI models, checks that every module imports cleanly, then runs their pytest suite with coverage (uploaded as an artifact).                        |
+| Frontend Test & Build       | Code Quality Checks | Installs dependencies, lints, runs the Vitest suite with coverage (uploaded as an artifact), then produces the production Vite build and uploads the bundle.        |
 
 ## Documentation
 
