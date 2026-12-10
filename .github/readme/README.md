@@ -1,19 +1,119 @@
-## CI/CD Pipeline
+# CI/CD Pipeline
 
-DeltaForge uses GitHub Actions for continuous integration and deployment:
+DeltaForge uses a single GitHub Actions workflow, [`cicd.yml`](../workflows/cicd.yml), to validate every change. It contains four jobs: one formatting gate followed by three jobs that run in parallel and cover the trading backend, the AI models, and the web dashboard. See the [root README](../../README.md) for the project overview.
 
-| Stage                | Control Area                    | Institutional-Grade Detail                                                              |
-| :------------------- | :------------------------------ | :-------------------------------------------------------------------------------------- |
-| **Formatting Check** | Change Triggers                 | Enforced on all `push` and `pull_request` events to `main` and `develop`                |
-|                      | Manual Oversight                | On-demand execution via controlled `workflow_dispatch`                                  |
-|                      | Source Integrity                | Full repository checkout with complete Git history for auditability                     |
-|                      | Python Runtime Standardization  | Python 3.10 with deterministic dependency caching                                       |
-|                      | Backend Code Hygiene            | `autoflake` to detect unused imports/variables using non-mutating diff-based validation |
-|                      | Backend Style Compliance        | `black --check` to enforce institutional formatting standards                           |
-|                      | Non-Intrusive Validation        | Temporary workspace comparison to prevent unauthorized source modification              |
-|                      | Node.js Runtime Control         | Node.js 18 with locked dependency installation via `npm ci`                             |
-|                      | Web Frontend Formatting Control | Prettier checks for web-facing assets                                                   |
-|                      | Mobile Frontend Formatting      | Prettier enforcement for mobile application codebases                                   |
-|                      | Documentation Governance        | Repository-wide Markdown formatting enforcement                                         |
-|                      | Infrastructure Configuration    | Prettier validation for YAML/YML infrastructure definitions                             |
-|                      | Compliance Gate                 | Any formatting deviation fails the pipeline and blocks merge                            |
+## Triggers
+
+| Trigger             | Scope                          | Purpose                                         |
+| :------------------ | :----------------------------- | :---------------------------------------------- |
+| `push`              | `main` and `develop`           | Validate every commit that lands on a main line |
+| `pull_request`      | Targeting `main` and `develop` | Block merges that fail any check                |
+| `workflow_dispatch` | Any branch, run manually       | On-demand execution                             |
+
+## Pipeline Overview
+
+```mermaid
+flowchart LR
+    cq["1. Code Quality Checks"] --> be["2. Backend Test & Build"]
+    cq --> ai["3. AI Models Test & Validation"]
+    cq --> fe["4. Frontend Test & Build"]
+```
+
+| #   | Job ID                | Display name                | Depends on     | Timeout    | Runtime              |
+| :-- | :-------------------- | :-------------------------- | :------------- | :--------- | :------------------- |
+| 1   | `code_quality`        | Code Quality Checks         | None           | Default    | Python 3.11, Node 20 |
+| 2   | `backend_test_build`  | Backend Test & Build        | `code_quality` | 45 minutes | Python 3.11, Docker  |
+| 3   | `ai_models_test`      | AI Models Test & Validation | `code_quality` | 45 minutes | Python 3.11          |
+| 4   | `frontend_test_build` | Frontend Test & Build       | `code_quality` | Default    | Node 20              |
+
+If Code Quality Checks fails, none of the other three jobs start, so formatting problems fail the run before any heavy dependencies are installed.
+
+## Job 1: Code Quality Checks
+
+| Stage                 | Control area          | Detail                                                                                                                                 |
+| :-------------------- | :-------------------- | :------------------------------------------------------------------------------------------------------------------------------------- |
+| Source integrity      | Checkout              | Full repository checkout with complete Git history (`fetch-depth: 0`)                                                                  |
+| Python runtime        | Standardization       | Python 3.11 with `autoflake` and `black==25.11.0` installed; Black is pinned so a new release cannot change formatting unexpectedly    |
+| Python hygiene        | Unused code           | `autoflake --remove-all-unused-imports --remove-unused-variables --recursive --check .`                                                |
+| Python style          | Formatting            | `black . --check` across the whole repository, covering the backend and AI models                                                      |
+| Node runtime          | Standardization       | Node.js 20 with `prettier` and `prettier-plugin-solidity` installed globally                                                           |
+| Repository formatting | Prettier              | Checks `js`, `jsx`, `ts`, `tsx`, `json`, `html`, `css`, `md`, `sol`, `yml`, and `yaml` files, including this workflow and both READMEs |
+| Version note          | Prettier              | Prettier is not pinned, so the job uses the latest release at run time; a new Prettier release can change formatting results           |
+| Compliance gate       | Fail on any deviation | Both checks are non-mutating, so a formatting difference fails the job instead of rewriting code                                       |
+
+## Job 2: Backend Test & Build
+
+| Stage                | Control area      | Detail                                                                                                                                                                                                                                 |
+| :------------------- | :---------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Environment          | Dependencies      | Python 3.11 with pip caching keyed on `code/backend/requirements.txt` and `infrastructure/docker/requirements-api.txt`; installs both files (the Docker image does too) plus `pytest` and `pytest-cov`                                 |
+| Tests                | Backend suite     | `pytest code/backend/tests --cov=backend` with a terminal report that skips fully covered files and an XML report, run from the repository root so `pytest.ini` (`pythonpath = code`, `--strict-markers`) and `code/conftest.py` apply |
+| Reporting            | Coverage          | Uploads `backend-coverage-report` (`code/backend/coverage.xml`) on every run, kept for 30 days                                                                                                                                         |
+| Image build          | Docker Buildx     | Builds `infrastructure/docker/Dockerfile.backend` with the repository root as context as `deltaforge-backend:ci`, loaded locally and not pushed, with the GitHub Actions layer cache                                                   |
+| Image hardening      | Non-root user     | Runs `id -u` in the image and fails the job if the user id is `0`                                                                                                                                                                      |
+| Runtime verification | Container smoke   | Starts the image detached on port 8000 with `DELTAFORGE_MODE=sandbox` and a throwaway auth secret, then polls `/api/health` every 2 seconds for up to 60 seconds                                                                       |
+| Runtime verification | Health assertion  | The health response must contain `"status":"ok"`; otherwise the job prints the container logs and fails                                                                                                                                |
+| Diagnostics          | Failure logs      | Prints container logs whenever an earlier step fails                                                                                                                                                                                   |
+| Cleanup              | Container removal | Always removes the container, even when the smoke test fails                                                                                                                                                                           |
+
+## Job 3: AI Models Test & Validation
+
+| Stage             | Control area        | Detail                                                                                                                                                                                             |
+| :---------------- | :------------------ | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Environment       | Import path         | `PYTHONPATH` points at `code/` because `ai_models` is imported as a top-level package; `AI_MODELS_DIR` is `code/ai_models`                                                                         |
+| Dependencies      | Backend stack       | Python 3.11 with pip caching keyed on `code/backend/requirements.txt`; installs it plus `pytest` and `pytest-cov`, because `ai_models` has no requirements file of its own                         |
+| Static validation | Byte-compile        | `python -m compileall -q code/ai_models`, which also covers files the tests never import                                                                                                           |
+| Static validation | Import verification | Resolves every name in `ai_models.__all__` and imports five modules: `anomaly.anomaly_detector`, `features.feature_extractor`, `learning.online_learner`, `scoring.signal_scorer`, and `ml_engine` |
+| Tests             | AI models suite     | `pytest code/ai_models/tests --cov=ai_models` with a terminal report that skips fully covered files and an XML report                                                                              |
+| Reporting         | Coverage            | Uploads `ai-models-coverage-report` (`code/ai_models/coverage.xml`) on every run, kept for 30 days                                                                                                 |
+
+## Job 4: Frontend Test & Build
+
+All steps run in `frontend`.
+
+| Stage        | Control area   | Detail                                                                                                                                                       |
+| :----------- | :------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Environment  | Node runtime   | Node.js 20 with npm caching keyed on `frontend/package-lock.json`                                                                                            |
+| Dependencies | Locked install | `npm ci`, which installs exactly what `package-lock.json` pins                                                                                               |
+| Static check | Lint           | `npm run lint` (ESLint over `src`)                                                                                                                           |
+| Tests        | Vitest         | `npm run test:coverage` runs the jsdom suite for format helpers, the REST client, auth context, route guards, the sign in and sign up pages, and app routing |
+| Reporting    | Coverage       | Uploads `frontend-coverage-report` (`frontend/coverage/`) on every run, kept for 30 days                                                                     |
+| Build        | Production     | `npm run build` (Vite) writes the bundle to `frontend/dist`                                                                                                  |
+| Reporting    | Artifact       | Uploads `frontend-dist` on success, kept for 7 days                                                                                                          |
+
+## Artifacts
+
+| Artifact                    | Produced by                 | Contents                      | Retention |
+| :-------------------------- | :-------------------------- | :---------------------------- | :-------- |
+| `backend-coverage-report`   | Backend Test & Build        | `code/backend/coverage.xml`   | 30 days   |
+| `ai-models-coverage-report` | AI Models Test & Validation | `code/ai_models/coverage.xml` | 30 days   |
+| `frontend-coverage-report`  | Frontend Test & Build       | `frontend/coverage/`          | 30 days   |
+| `frontend-dist`             | Frontend Test & Build       | `frontend/dist/`              | 7 days    |
+
+Coverage reports are uploaded even when tests fail, so they remain available for debugging. No step in the workflow is marked `continue-on-error`, so every failure fails its job.
+
+## Not Covered by CI
+
+The workflow does not currently validate the MQL4 and MQL5 Expert Advisors, the Terraform configuration, the Kubernetes manifest, the Docker Compose file, the Dockerfiles other than the backend image, the shell scripts, or the documentation links and code samples.
+
+## Reproducing the Checks Locally
+
+```bash
+# Job 1: formatting (from the repository root)
+pip install autoflake black==25.11.0
+autoflake --remove-all-unused-imports --remove-unused-variables --recursive --check .
+black . --check
+npm install -g prettier prettier-plugin-solidity
+prettier --plugin="$(npm root -g)/prettier-plugin-solidity/dist/index.js" \
+  --check "**/*.{js,jsx,ts,tsx,json,html,css,md,sol,yml,yaml}"
+
+# Job 2: backend tests and image (from the repository root)
+pip install -r code/backend/requirements.txt -r infrastructure/docker/requirements-api.txt pytest pytest-cov
+pytest code/backend/tests --cov=backend
+docker build -f infrastructure/docker/Dockerfile.backend -t deltaforge-backend:ci .
+
+# Job 3: AI models tests (from the repository root)
+pytest code/ai_models/tests --cov=ai_models
+
+# Job 4: frontend (from frontend)
+npm ci && npm run lint && npm run test:coverage && npm run build
+```
