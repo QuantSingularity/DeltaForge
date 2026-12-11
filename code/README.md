@@ -2,7 +2,7 @@
 
 ## Structure
 
-```
+```text
 code/
 ├── conftest.py            # Shared pytest fixtures (base_config, make_ohlcv)
 ├── testkit.py             # Importable synthetic-OHLCV helper for tests
@@ -68,9 +68,16 @@ code/
     ├── api/               # FastAPI server backing the web dashboard
     │   ├── server.py      # REST + WebSocket endpoints, serves built frontend
     │   ├── feed.py        # Live feed engine (real strategy + ML stack)
-    │   └── state.py       # Thread-safe shared dashboard state
+    │   └── state.py       # Thread-safe shared dashboard state (incl. connected EAs)
     │
-    └── tests/             # backend tests across 9 test files
+    ├── bridge/            # MetaTrader EA bridge, served under /api/ea/*
+    │   ├── decision.py    # Shared pipeline: votes, HTF, ML, SL/TP, lot size
+    │   ├── service.py     # EABridge: register, heartbeat, signal, trades
+    │   ├── router.py      # FastAPI routes (EA key or bearer token)
+    │   ├── models.py      # Request models
+    │   └── security.py    # EA key: DELTAFORGE_EA_KEY or persisted .ea_key
+    │
+    └── tests/             # backend tests (incl. EA bridge unit, HTTP and MQL contract tests)
 ```
 
 ## Quick Start
@@ -96,7 +103,7 @@ pytest code/backend/tests/ -v      # Backend tests only
 pytest code/ai_models/tests/ -v    # AI/ML tests only
 ```
 
-The full suite is **404 tests** (365 backend + 39 AI/ML) and all pass.
+The full suite collects **516 test cases** (477 backend + 39 AI/ML) and all pass. The EA bridge is covered by `test_bridge_decision.py` (decision pipeline), `test_ea_bridge_http.py` (end-to-end over real HTTP, sending the JSON the EAs build) and `test_mql_bridge_contract.py` (static checks of the MQL sources against the server).
 
 ## Package Imports
 

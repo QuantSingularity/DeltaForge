@@ -1,12 +1,12 @@
 //+------------------------------------------------------------------+
 //|                                              DeltaForge_EA.mq5       |
-//|                        DeltaForge Agentic AI Trading System v1.0     |
+//|                        DeltaForge Agentic AI Trading System v1.1     |
 //|                                     https://deltaforge.tech          |
 //+------------------------------------------------------------------+
 #property copyright   "DeltaForge Trading Systems"
 #property link        "https://deltaforge.tech"
-#property version     "1.00"
-#property description "DeltaForge Multi-Strategy Agentic AI EA with ML Signal Scoring"
+#property version     "1.10"
+#property description "DeltaForge Multi-Strategy Agentic AI EA with ML Signal Scoring and DeltaForge API bridge"
 #property strict
 
 #include <Trade\Trade.mqh>
@@ -17,6 +17,7 @@
 #include "Include\RiskManager.mqh"
 #include "Include\DisplayPanel.mqh"
 #include "Include\MLFilter.mqh"
+#include "Include\DeltaForgeBridge.mqh"
 
 //+------------------------------------------------------------------+
 //| BOT CONTROL                                                       |
@@ -110,6 +111,25 @@ input bool     InpRequireBothHTF       = false;           // Require BOTH higher
 input bool     InpHTFConfirmEnabled    = true;            // HTF Confirmation ON/OFF
 
 //+------------------------------------------------------------------+
+//| DELTAFORGE API BRIDGE                                             |
+//| With InpUseApi on, the DeltaForge API runs the 26 strategies,     |
+//| HTF check, ML score, SL/TP and lot size, and the strategy, risk,  |
+//| ML and HTF inputs above are not used. This EA sends closed bars,  |
+//| executes the decision, manages trailing stops and reports closed  |
+//| trades back. Allow the URL under Tools > Options > Expert Advisors|
+//+------------------------------------------------------------------+
+input group "=== DELTAFORGE API ==="
+input bool     InpUseApi               = true;                  // Use DeltaForge API for decisions
+input string   InpApiUrl               = "http://127.0.0.1:8000"; // API base URL (allow it in WebRequest list)
+input string   InpApiKey               = "";                    // EA key (GET /api/ea/key or DELTAFORGE_EA_KEY)
+input int      InpApiTimeoutMs         = 5000;                  // HTTP timeout (ms)
+input int      InpApiHeartbeatSecs     = 30;                    // Heartbeat interval (secs, 5-60)
+input int      InpApiBars              = 300;                   // Bars sent for the scan timeframe
+input int      InpApiHtfBars           = 120;                   // Bars sent per higher timeframe
+input bool     InpApiFallbackLocal     = true;                  // Use local strategies if the API is down
+input bool     InpApiSyncTrail         = true;                  // Take trail-stop settings from the API
+
+//+------------------------------------------------------------------+
 //| DISPLAY                                                           |
 //+------------------------------------------------------------------+
 input group "=== DISPLAY ==="
@@ -146,6 +166,23 @@ CMLFilter*     g_ML;
 CRiskManager*  g_Risk;
 CStrategies*   g_Strategies;
 
+// DeltaForge API bridge
+CDeltaForgeBridge g_Api;
+bool           g_UseApi      = false;   // API mode active for this run
+bool           g_ApiPaused   = false;   // server paused trading (dashboard or config)
+datetime       g_LastApiBeat = 0;       // last heartbeat (local clock)
+datetime       g_LastLocalAnomalyCheck = 0;
+
+// Trail settings in force: the inputs, or the API's when InpApiSyncTrail is on
+bool           g_TrailEnabled;
+ENUM_TRAIL_TYPE g_TrailType;
+double         g_TrailPercent;
+double         g_TrailDollar;
+int            g_TrailTimeMins;
+double         g_VolatilityMult;
+double         g_TrailAtrMult;
+int            g_TrailAtrPeriod;
+
 //+------------------------------------------------------------------+
 //| Expert initialization                                             |
 //+------------------------------------------------------------------+
@@ -177,8 +214,38 @@ int OnInit()
    g_LastScan4H  = 0;
    g_LastScan1D  = 0;
 
-   // Set timer to check every 60 seconds
-   EventSetTimer(60);
+   // Trail settings start from the inputs
+   g_TrailEnabled   = InpTrailStopEnabled;
+   g_TrailType      = InpTrailType;
+   g_TrailPercent   = InpTrailPercent;
+   g_TrailDollar    = InpTrailDollar;
+   g_TrailTimeMins  = InpTrailTimeMins;
+   g_VolatilityMult = InpVolatilityMult;
+   g_TrailAtrMult   = InpATRMultiplier;
+   g_TrailAtrPeriod = InpATRPeriod;
+
+   // DeltaForge API bridge
+   g_UseApi = InpUseApi;
+   if(g_UseApi && DF_InTester()) {
+      g_UseApi = false;
+      Print("DeltaForge: API bridge is off in the Strategy Tester (WebRequest is not available there). Using local strategies.");
+   }
+   if(g_UseApi) {
+      if(StringLen(InpApiKey) == 0)
+         Print("DeltaForge: InpApiKey is empty, so the API will reject requests. Set it to the EA key.");
+      g_Api.Init(InpApiUrl, InpApiKey, InpApiTimeoutMs, g_Symbol, g_MagicNumber, "1.10");
+      if(g_Api.Register()) {
+         ApplyApiConfig();
+         Print("DeltaForge: connected to the API at ", InpApiUrl);
+      } else {
+         Print("DeltaForge: API not reachable yet. ",
+               InpApiFallbackLocal ? "Local strategies are used until it is."
+                                   : "No trades are placed until it is.");
+      }
+   }
+
+   // Timer: every 60 seconds, or faster in API mode so heartbeats keep to their interval
+   EventSetTimer(g_UseApi ? (int)MathMax(5, MathMin(60, InpApiHeartbeatSecs)) : 60);
 
    // Initial panel draw
    g_Panel.Draw(g_BotRunning, g_Symbol, 0, 0, 0, 0, 0);
@@ -206,6 +273,10 @@ void OnDeinit(const int reason)
 //+------------------------------------------------------------------+
 void OnTimer()
 {
+   // Heartbeat and closed-trade report to the DeltaForge API
+   if(g_UseApi)
+      ApiHousekeeping();
+
    if(!g_BotRunning) {
       g_Panel.UpdateStatus(false, "BOT STOPPED - Manual Restart Required");
       return;
@@ -213,8 +284,21 @@ void OnTimer()
 
    datetime now = TimeCurrent();
 
-   // Auto-anomaly detection
-   if(InpAutoStopOnAnomaly && g_ML.DetectAnomaly(g_Symbol, PERIOD_M15)) {
+   // The API can pause every EA at once (dashboard or config)
+   if(g_UseApi && g_ApiPaused) {
+      g_Panel.UpdateStatus(true, "PAUSED BY DELTAFORGE API");
+      return;
+   }
+
+   // Auto-anomaly detection: the API's detector when connected, else the local one
+   bool anomaly = false;
+   if(g_UseApi && g_Api.Online())
+      anomaly = g_Api.Anomaly();
+   else if((now - g_LastLocalAnomalyCheck) >= 55) {
+      g_LastLocalAnomalyCheck = now;
+      anomaly = g_ML.DetectAnomaly(g_Symbol, PERIOD_M15);
+   }
+   if(InpAutoStopOnAnomaly && anomaly) {
       g_BotRunning = false;
       g_Panel.UpdateStatus(false, "AUTO-STOPPED: Market Anomaly Detected");
       Alert("DeltaForge: BOT AUTO-STOPPED on ", g_Symbol, " - Anomaly detected!");
@@ -252,7 +336,7 @@ void OnTimer()
 void OnTick()
 {
    // Always manage trailing stops on each tick if enabled
-   if(g_BotRunning && InpTrailStopEnabled)
+   if(g_BotRunning && g_TrailEnabled)
       ManageTrailStops();
 
    // Update panel price info
@@ -279,11 +363,83 @@ void OnChartEvent(const int id, const long& lparam, const double& dparam, const 
 }
 
 //+------------------------------------------------------------------+
+//| DeltaForge API: settings, heartbeat and decisions                 |
+//+------------------------------------------------------------------+
+void ApplyApiConfig()
+{
+   SDfServerConfig c = g_Api.Config();
+   if(!c.valid) return;
+   g_ApiPaused = !c.trading_enabled;
+   if(!InpApiSyncTrail) return;
+   g_TrailEnabled = c.trail_enabled;
+   if(c.trail_type >= 0 && c.trail_type <= 4)
+      g_TrailType = (ENUM_TRAIL_TYPE)c.trail_type;
+   g_TrailPercent   = c.trail_percent;
+   g_TrailDollar    = c.trail_dollar;
+   g_TrailTimeMins  = c.trail_time_mins;
+   g_VolatilityMult = c.trail_volatility_mult;
+   g_TrailAtrMult   = c.trail_atr_mult;
+   g_TrailAtrPeriod = c.trail_atr_period;
+}
+
+void ApiHousekeeping()
+{
+   // Real clock, not TimeCurrent(): the server time stands still while the market is closed
+   datetime nowLocal = TimeLocal();
+   if((nowLocal - g_LastApiBeat) < MathMax(5, InpApiHeartbeatSecs)) return;
+   g_LastApiBeat = nowLocal;
+   if(g_Api.Heartbeat()) {
+      ApplyApiConfig();
+      g_Api.ReportClosedTrades();
+   }
+}
+
+void ApplyApiDecision(ENUM_TIMEFRAMES tf, SDfDecision &d)
+{
+   // Show the server's view on the panel
+   SSignalResult sig;
+   sig.direction     = (d.direction > 0) ? SIGNAL_BUY : ((d.direction < 0) ? SIGNAL_SELL : SIGNAL_NONE);
+   sig.confluence    = d.confluence;
+   sig.ml_score      = d.ml_score;
+   sig.strategy_hits = d.hits;
+   sig.suggested_sl  = d.sl;
+   sig.suggested_tp  = d.tp;
+   sig.probability   = d.probability;
+   g_Panel.UpdateSignal(sig, tf);
+
+   if(d.reason != "ok") {
+      if(d.reason != "no_signal")
+         Print("DeltaForge [", EnumToString(tf), "]: no trade (", d.reason, ")");
+      return;
+   }
+   if(d.lots <= 0 || d.sl <= 0) return;
+
+   if(PlaceOrder(sig.direction, d.lots, d.sl, d.tp, tf, d.decision_id))
+      g_Api.Heartbeat();   // publish the new position to the dashboard right away
+}
+
+//+------------------------------------------------------------------+
 //| Scan a specific timeframe for signals                             |
 //+------------------------------------------------------------------+
 void ScanTimeframe(ENUM_TIMEFRAMES tf)
 {
    if(!g_BotRunning) return;
+
+   // Server-side decision: strategies, HTF, ML score, SL/TP and lot size
+   if(g_UseApi) {
+      if(g_ApiPaused) return;
+      SDfDecision d;
+      if(g_Api.RequestDecision(tf, InpApiBars, InpApiHtfBars, d)) {
+         ApplyApiConfig();
+         ApplyApiDecision(tf, d);
+         return;
+      }
+      if(!InpApiFallbackLocal) {
+         g_Panel.UpdateStatus(g_BotRunning, "API offline - scan skipped");
+         return;
+      }
+      Print("DeltaForge [", EnumToString(tf), "]: API unavailable, using local strategies");
+   }
 
    // Risk checks first
    if(!g_Risk.CanPlaceOrder(g_Symbol, 0)) return;
@@ -450,9 +606,12 @@ void CalculateSLTP(ENUM_TIMEFRAMES tf, ENUM_SIGNAL dir,
 //| Place an order                                                    |
 //+------------------------------------------------------------------+
 bool PlaceOrder(ENUM_SIGNAL dir, double lots, double sl, double tp,
-                ENUM_TIMEFRAMES tf)
+                ENUM_TIMEFRAMES tf, string decisionId = "")
 {
-   string comment = "DeltaForge|" + EnumToString(tf);
+   // API decisions are tagged "DF|<id>|<tf>" so the API can match the closed trade
+   // back to the decision and learn from the outcome
+   string comment = (decisionId == "") ? "DeltaForge|" + EnumToString(tf)
+                                       : "DF|" + decisionId + "|" + DF_TfName(tf);
    bool   res     = false;
 
    if(dir == SIGNAL_BUY) {
@@ -509,7 +668,7 @@ void CheckManualTrades()
 //+------------------------------------------------------------------+
 void ManageTrailStops()
 {
-   if(!InpTrailStopEnabled) return;
+   if(!g_TrailEnabled) return;
 
    for(int i = PositionsTotal() - 1; i >= 0; i--) {
       if(!PosInfo.SelectByIndex(i)) continue;
@@ -520,34 +679,34 @@ void ManageTrailStops()
       double curTP   = PosInfo.TakeProfit();
       double bid     = SymbolInfoDouble(g_Symbol, SYMBOL_BID);
       double ask     = SymbolInfoDouble(g_Symbol, SYMBOL_ASK);
-      double atr     = g_Risk.GetATR(g_Symbol, PERIOD_H1, InpATRPeriod);
+      double atr     = g_Risk.GetATR(g_Symbol, PERIOD_H1, g_TrailAtrPeriod);
       double tickVal = SymbolInfoDouble(g_Symbol, SYMBOL_TRADE_TICK_VALUE);
       int    digits  = (int)SymbolInfoInteger(g_Symbol, SYMBOL_DIGITS);
       double newSL   = 0;
 
       // ── Compute new SL per trail type ─────────────────────────
       if(PosInfo.PositionType() == POSITION_TYPE_BUY) {
-         switch(InpTrailType) {
+         switch(g_TrailType) {
             case TRAIL_PERCENT:
-               newSL = bid * (1.0 - InpTrailPercent / 100.0);
+               newSL = bid * (1.0 - g_TrailPercent / 100.0);
                break;
             case TRAIL_DOLLAR:
-               newSL = (tickVal > 0) ? bid - InpTrailDollar / tickVal
-                                     : bid - atr * InpATRMultiplier;
+               newSL = (tickVal > 0) ? bid - g_TrailDollar / tickVal
+                                     : bid - atr * g_TrailAtrMult;
                break;
             case TRAIL_TIME: {
                datetime openTime = PosInfo.Time();
                double elapsed    = (double)(TimeCurrent() - openTime) / 60.0;
-               double tighten    = MathMin(1.0, elapsed / MathMax((double)InpTrailTimeMins, 1.0));
-               double dist       = atr * InpATRMultiplier * (1.0 - tighten * 0.5);
+               double tighten    = MathMin(1.0, elapsed / MathMax((double)g_TrailTimeMins, 1.0));
+               double dist       = atr * g_TrailAtrMult * (1.0 - tighten * 0.5);
                newSL = bid - dist;
             } break;
             case TRAIL_VOLATILITY:
-               newSL = bid - atr * InpVolatilityMult;
+               newSL = bid - atr * g_VolatilityMult;
                break;
             case TRAIL_ATR:
             default:
-               newSL = bid - atr * InpATRMultiplier;
+               newSL = bid - atr * g_TrailAtrMult;
                break;
          }
          newSL = NormalizeDouble(newSL, digits);
@@ -565,27 +724,27 @@ void ManageTrailStops()
          }
       }
       else if(PosInfo.PositionType() == POSITION_TYPE_SELL) {
-         switch(InpTrailType) {
+         switch(g_TrailType) {
             case TRAIL_PERCENT:
-               newSL = ask * (1.0 + InpTrailPercent / 100.0);
+               newSL = ask * (1.0 + g_TrailPercent / 100.0);
                break;
             case TRAIL_DOLLAR:
-               newSL = (tickVal > 0) ? ask + InpTrailDollar / tickVal
-                                     : ask + atr * InpATRMultiplier;
+               newSL = (tickVal > 0) ? ask + g_TrailDollar / tickVal
+                                     : ask + atr * g_TrailAtrMult;
                break;
             case TRAIL_TIME: {
                datetime openTime = PosInfo.Time();
                double elapsed    = (double)(TimeCurrent() - openTime) / 60.0;
-               double tighten    = MathMin(1.0, elapsed / MathMax((double)InpTrailTimeMins, 1.0));
-               double dist       = atr * InpATRMultiplier * (1.0 - tighten * 0.5);
+               double tighten    = MathMin(1.0, elapsed / MathMax((double)g_TrailTimeMins, 1.0));
+               double dist       = atr * g_TrailAtrMult * (1.0 - tighten * 0.5);
                newSL = ask + dist;
             } break;
             case TRAIL_VOLATILITY:
-               newSL = ask + atr * InpVolatilityMult;
+               newSL = ask + atr * g_VolatilityMult;
                break;
             case TRAIL_ATR:
             default:
-               newSL = ask + atr * InpATRMultiplier;
+               newSL = ask + atr * g_TrailAtrMult;
                break;
          }
          newSL = NormalizeDouble(newSL, digits);

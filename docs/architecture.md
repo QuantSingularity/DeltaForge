@@ -2,7 +2,7 @@
 
 ## Full Directory Map
 
-```
+```text
 DeltaForge/
 ├── README.md
 ├── pyproject.toml
@@ -83,6 +83,14 @@ DeltaForge/
 │       │   ├── event_log.py               ← EventLog store + all EVT_* type constants
 │       │   └── dashboard.py               ← DeltaForgeDisplay: 5-panel Rich dashboard
 │       │
+│       ├── bridge/                        ← MetaTrader EA bridge (served under /api/ea/*)
+│       │   ├── __init__.py
+│       │   ├── decision.py                ← shared pipeline: votes, HTF, ML, SL/TP, lot size
+│       │   ├── service.py                 ← EABridge: register, heartbeat, signal, trades
+│       │   ├── router.py                  ← FastAPI routes
+│       │   ├── models.py                  ← request models
+│       │   └── security.py                ← EA key (env var or persisted .ea_key)
+│       │
 │       ├── notifications/                 ← NEW: notification channels
 │       │   ├── __init__.py
 │       │   ├── notifier.py                ← Notifier dispatcher + NotificationEvent
@@ -105,10 +113,13 @@ DeltaForge/
 │
 ├── infrastructure/
 │   ├── README.md
-│   ├── mql4/DeltaForge_EA.mq4            ← MT4 EA (26 strategies, 5 trail types)
+│   ├── mql4/
+│   │   ├── DeltaForge_EA.mq4             ← MT4 EA (API client; 23 local fallback strategies)
+│   │   └── Include/DeltaForgeBridge.mqh  ← shared API bridge (identical to the MQL5 copy)
 │   └── mql5/
-│       ├── DeltaForge_EA.mq5             ← MT5 EA (26 strategies, 5 trail types)
+│       ├── DeltaForge_EA.mq5             ← MT5 EA (API client; 26 local fallback strategies)
 │       └── Include/
+│           ├── DeltaForgeBridge.mqh      ← shared API bridge (HTTP, JSON, protocol)
 │           ├── Strategies.mqh            ← strategy class (LuxAlgo, News, Quant + 23)
 │           ├── RiskManager.mqh
 │           ├── MLFilter.mqh
@@ -129,7 +140,7 @@ DeltaForge/
 
 ## Module Dependency Graph
 
-```
+```text
 main.py
   ├── core/config.py          ← ConfigManager (no internal deps)
   ├── core/logger.py          ← setup_logging  (no internal deps)
@@ -165,6 +176,51 @@ main.py
         ├── learning/online_learner.py   → scoring/signal_scorer
         └── features/feature_extractor.py (no internal deps)
 ```
+
+---
+
+## MetaTrader Bridge
+
+The MT4 and MT5 Expert Advisors are thin clients of the Python trading core. In
+API mode (`InpUseApi = true`, the default) the EA sends closed bars and account
+data over HTTP, and the API answers with a decision computed by the same strategy
+engine, higher-timeframe check, ML scorer and risk code the terminal bot uses
+(`backend/bridge/decision.py`). The EA executes the order, manages trailing stops
+on every tick, and reports closed trades back so MetaTrader results feed the
+shared online learner.
+
+```text
+MetaTrader EA                                   DeltaForge API (FastAPI)
+─────────────                                   ────────────────────────
+OnInit    ── POST /api/ea/register ──────────►  handshake, returns server settings
+OnTimer   ── POST /api/ea/heartbeat ─────────►  balance, equity, positions, bid/ask
+          ◄── trading_enabled, trail_*, anomaly (pause, trail sync, anomaly stop)
+scan      ── POST /api/ea/signal ────────────►  bars, positions, symbol spec
+          ◄── direction, sl, tp, lots, decision_id
+          ── OrderSend, comment "DF|<id>|<tf>"
+OnTimer   ── POST /api/ea/trades ────────────►  closed trades since the last report
+                                                 └─► online learner (matched by decision_id)
+```
+
+| Concern           | How it works                                                                                                                                                                    |
+| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Authentication    | Every EA request carries `X-DeltaForge-EA-Key`. The key is `DELTAFORGE_EA_KEY`, or a generated value persisted in `code/backend/.ea_key`.                                       |
+| Key and control   | `GET /api/ea/key` and `POST /api/ea/control` need a normal dashboard bearer token. `GET /api/ea/status` is read-only and masks account numbers.                                 |
+| Single source     | Strategies, HTF rule, ML scoring, SL/TP and risk gates run once, in Python. `htf_confirms` is shared by the terminal bot and the bridge.                                        |
+| Sizing            | The EA sends the symbol specification (tick size and value, lot limits, stops level); the API sizes the lot and refuses a trade whose minimum lot exceeds `max_loss_per_trade`. |
+| Pausing           | `POST /api/ea/control {"enabled": false}` or `bot_running: false` in `config.json` pauses every EA; existing trailing stops keep running.                                       |
+| Anomaly stop      | The API runs the anomaly detector on each EA heartbeat and tells the EA to stop; the EA's local detector is used only when the API is unreachable.                              |
+| Trailing stops    | Applied by the EA on every tick. The type and parameters come from `trail_stop` in `config.json` when `InpApiSyncTrail` is on.                                                  |
+| Learning          | The decision context is kept by `decision_id`; when the closed trade arrives with the same id in its comment, the outcome trains the shared scorer.                             |
+| Offline behaviour | With `InpApiFallbackLocal = true` the EA falls back to its built-in strategies when the API is down, and returns to the API as soon as it answers.                              |
+| Idempotency       | Closed trades are de-duplicated by ticket, so a retried report never double-counts.                                                                                             |
+| Dashboard         | EA positions appear in open trades, closed trades in the trade history, and each EA in the `ea` section of `/api/state`. EA PnL never touches the sandbox balance.              |
+
+The two EAs share one implementation of the protocol, `Include/DeltaForgeBridge.mqh`
+(platform differences sit in `#ifdef __MQL5__` blocks). The MetaTrader sources are
+not compiled in CI; `test_mql_bridge_contract.py` instead pins the identical include
+copies, delimiter balance, the JSON keys each side sends and reads, trail codes, the
+HTF map and the order-comment format.
 
 ---
 

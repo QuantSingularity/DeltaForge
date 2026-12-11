@@ -1,13 +1,15 @@
 //+------------------------------------------------------------------+
 //|                                              DeltaForge_EA.mq4       |
-//|                        DeltaForge Agentic AI Trading System v1.0     |
+//|                        DeltaForge Agentic AI Trading System v1.1     |
 //|                                     https://deltaforge.tech          |
 //+------------------------------------------------------------------+
 #property copyright "DeltaForge Trading Systems"
 #property link      "https://deltaforge.tech"
-#property version   "1.00"
-#property description "DeltaForge Multi-Strategy Agentic AI EA - MT4 Version"
+#property version   "1.10"
+#property description "DeltaForge Multi-Strategy Agentic AI EA - MT4 Version with DeltaForge API bridge"
 #property strict
+
+#include "Include\DeltaForgeBridge.mqh"
 
 //+------------------------------------------------------------------+
 //| ENUMERATIONS                                                      |
@@ -81,6 +83,19 @@ extern int    InpScan1D              = 86400;   // D1 scan (secs)
 extern bool   InpHTFConfirm          = true;    // HTF Confirmation
 extern bool   InpBothHTF             = false;   // Require Both HTF
 
+// DeltaForge API bridge. With InpUseApi on, the API runs the 26 strategies, HTF
+// check, ML score, SL/TP and lot size, and the strategy, risk, ML and HTF inputs
+// above are not used. Allow the URL under Tools > Options > Expert Advisors.
+extern bool   InpUseApi              = true;                    // Use DeltaForge API for decisions
+extern string InpApiUrl              = "http://127.0.0.1:8000"; // API base URL (allow it in WebRequest list)
+extern string InpApiKey              = "";                      // EA key (GET /api/ea/key or DELTAFORGE_EA_KEY)
+extern int    InpApiTimeoutMs        = 5000;                    // HTTP timeout (ms)
+extern int    InpApiHeartbeatSecs    = 30;                      // Heartbeat interval (secs, 5-60)
+extern int    InpApiBars             = 300;                     // Bars sent for the scan timeframe
+extern int    InpApiHtfBars          = 120;                     // Bars sent per higher timeframe
+extern bool   InpApiFallbackLocal    = true;                    // Use local strategies if the API is down
+extern bool   InpApiSyncTrail        = true;                    // Take trail-stop settings from the API
+
 // Display
 extern int    InpPanelX              = 10;      // Panel X
 extern int    InpPanelY              = 30;      // Panel Y
@@ -97,6 +112,23 @@ int      g_Magic   = 20250001;
 string   g_prefix  = "NF4_";
 double   g_LastSL  = 0, g_LastTP = 0;
 
+// DeltaForge API bridge
+CDeltaForgeBridge g_Api;
+bool     g_UseApi      = false;   // API mode active for this run
+bool     g_ApiPaused   = false;   // server paused trading (dashboard or config)
+datetime g_LastApiBeat = 0;       // last heartbeat (local clock)
+datetime g_LastLocalAnomalyCheck = 0;
+
+// Trail settings in force: the inputs, or the API's when InpApiSyncTrail is on
+bool     g_TrailEnabled;
+int      g_TrailType;
+double   g_TrailPercent;
+double   g_TrailDollar;
+int      g_TrailTimeMins;
+double   g_VolatilityMult;
+double   g_TrailAtrMult;
+int      g_TrailAtrPeriod;
+
 //+------------------------------------------------------------------+
 //| INIT                                                              |
 //+------------------------------------------------------------------+
@@ -109,9 +141,41 @@ int OnInit()
    g_ScanIntervals[3]  = InpScan1D;
 
    ArrayInitialize(g_LastScan, 0);
-   EventSetTimer(60);
+
+   // Trail settings start from the inputs
+   g_TrailEnabled   = InpTrailEnabled;
+   g_TrailType      = InpTrailType;
+   g_TrailPercent   = InpTrailPercent;
+   g_TrailDollar    = InpTrailDollar;
+   g_TrailTimeMins  = InpTrailTimeMins;
+   g_VolatilityMult = InpVolatilityMult;
+   g_TrailAtrMult   = InpATRMult;
+   g_TrailAtrPeriod = InpATRPeriod;
+
+   // DeltaForge API bridge
+   g_UseApi = InpUseApi;
+   if(g_UseApi && DF_InTester()) {
+      g_UseApi = false;
+      Print("DeltaForge MT4: API bridge is off in the Strategy Tester (WebRequest is not available there). Using local strategies.");
+   }
+   if(g_UseApi) {
+      if(StringLen(InpApiKey) == 0)
+         Print("DeltaForge MT4: InpApiKey is empty, so the API will reject requests. Set it to the EA key.");
+      g_Api.Init(InpApiUrl, InpApiKey, InpApiTimeoutMs, Symbol(), g_Magic, "1.10");
+      if(g_Api.Register()) {
+         ApplyApiConfig();
+         Print("DeltaForge MT4: connected to the API at ", InpApiUrl);
+      } else {
+         Print("DeltaForge MT4: API not reachable yet. ",
+               InpApiFallbackLocal ? "Local strategies are used until it is."
+                                   : "No trades are placed until it is.");
+      }
+   }
+
+   // Timer: every 60 seconds, or faster in API mode so heartbeats keep to their interval
+   EventSetTimer(g_UseApi ? (int)MathMax(5, MathMin(60, InpApiHeartbeatSecs)) : 60);
    BuildPanel();
-   Print("DeltaForge EA v1.0 (MT4) initialized on ", Symbol());
+   Print("DeltaForge EA v1.1 (MT4) initialized on ", Symbol());
    return INIT_SUCCEEDED;
 }
 
@@ -129,11 +193,30 @@ void OnDeinit(const int reason)
 //+------------------------------------------------------------------+
 void OnTimer()
 {
+   // Heartbeat and closed-trade report to the DeltaForge API
+   if(g_UseApi)
+      ApiHousekeeping();
+
    if(!g_BotRunning) {
       PanelStatus(false, "BOT STOPPED");
       return;
    }
-   if(InpAutoStopOnAnomaly && DetectAnomaly()) {
+
+   // The API can pause every EA at once (dashboard or config)
+   if(g_UseApi && g_ApiPaused) {
+      PanelStatus(true, "PAUSED BY DELTAFORGE API");
+      return;
+   }
+
+   // Auto-anomaly detection: the API's detector when connected, else the local one
+   bool anomaly = false;
+   if(g_UseApi && g_Api.Online())
+      anomaly = g_Api.Anomaly();
+   else if((TimeCurrent() - g_LastLocalAnomalyCheck) >= 55) {
+      g_LastLocalAnomalyCheck = TimeCurrent();
+      anomaly = DetectAnomaly();
+   }
+   if(InpAutoStopOnAnomaly && anomaly) {
       g_BotRunning = false;
       PanelStatus(false, "AUTO-STOPPED: ANOMALY");
       Alert("DeltaForge MT4: BOT STOPPED - Anomaly on ", Symbol());
@@ -141,7 +224,7 @@ void OnTimer()
    }
 
    CheckManualTrades();
-   if(InpTrailEnabled) ManageTrails();
+   if(g_TrailEnabled) ManageTrails();
 
    datetime now = TimeCurrent();
    for(int i = 0; i < 4; i++) {
@@ -157,7 +240,7 @@ void OnTimer()
 //+------------------------------------------------------------------+
 void OnTick()
 {
-   if(g_BotRunning && InpTrailEnabled)
+   if(g_BotRunning && g_TrailEnabled)
       ManageTrails();
    PanelUpdatePrice(Bid, Ask);
 }
@@ -182,11 +265,75 @@ void OnChartEvent(const int id, const long &lparam,
 }
 
 //+------------------------------------------------------------------+
+//| DELTAFORGE API: SETTINGS, HEARTBEAT AND DECISIONS                 |
+//+------------------------------------------------------------------+
+void ApplyApiConfig()
+{
+   SDfServerConfig c = g_Api.Config();
+   if(!c.valid) return;
+   g_ApiPaused = !c.trading_enabled;
+   if(!InpApiSyncTrail) return;
+   g_TrailEnabled = c.trail_enabled;
+   if(c.trail_type >= 0 && c.trail_type <= 4)
+      g_TrailType = c.trail_type;
+   g_TrailPercent   = c.trail_percent;
+   g_TrailDollar    = c.trail_dollar;
+   g_TrailTimeMins  = c.trail_time_mins;
+   g_VolatilityMult = c.trail_volatility_mult;
+   g_TrailAtrMult   = c.trail_atr_mult;
+   g_TrailAtrPeriod = c.trail_atr_period;
+}
+
+void ApiHousekeeping()
+{
+   // Real clock, not TimeCurrent(): the server time stands still while the market is closed
+   datetime nowLocal = TimeLocal();
+   if((nowLocal - g_LastApiBeat) < MathMax(5, InpApiHeartbeatSecs)) return;
+   g_LastApiBeat = nowLocal;
+   if(g_Api.Heartbeat()) {
+      ApplyApiConfig();
+      g_Api.ReportClosedTrades();
+   }
+}
+
+void ApplyApiDecision(int tf, SDfDecision &d)
+{
+   // Show the server's view on the panel
+   PanelUpdateSignal(tf, d.direction, d.confluence, d.ml_score, d.probability, d.hits);
+
+   if(d.reason != "ok") {
+      if(d.reason != "no_signal")
+         Print("DeltaForge MT4 [TF", tf, "]: no trade (", d.reason, ")");
+      return;
+   }
+   if(d.lots <= 0 || d.sl <= 0) return;
+
+   if(PlaceOrder(d.direction, d.lots, d.sl, d.tp, tf, d.decision_id))
+      g_Api.Heartbeat();   // publish the new position to the dashboard right away
+}
+
+//+------------------------------------------------------------------+
 //| SCAN ONE TIMEFRAME                                                |
 //+------------------------------------------------------------------+
 void ScanTF(int tf)
 {
    if(!g_BotRunning) return;
+
+   // Server-side decision: strategies, HTF, ML score, SL/TP and lot size
+   if(g_UseApi) {
+      if(g_ApiPaused) return;
+      SDfDecision d;
+      if(g_Api.RequestDecision(tf, InpApiBars, InpApiHtfBars, d)) {
+         ApplyApiConfig();
+         ApplyApiDecision(tf, d);
+         return;
+      }
+      if(!InpApiFallbackLocal) {
+         PanelStatus(g_BotRunning, "API offline - scan skipped");
+         return;
+      }
+      Print("DeltaForge MT4 [TF", tf, "]: API unavailable, using local strategies");
+   }
    if(!CanPlaceOrder(0)) return;
 
    int    buyV = 0, sellV = 0, total = 0;
@@ -619,19 +766,24 @@ double CalcLots(double slPrice)
 //+------------------------------------------------------------------+
 //| PLACE ORDER                                                       |
 //+------------------------------------------------------------------+
-void PlaceOrder(int dir, double lots, double sl, double tp, int tf)
+bool PlaceOrder(int dir, double lots, double sl, double tp, int tf, string decisionId = "")
 {
    int type  = dir==1 ? OP_BUY : OP_SELL;
    double px = dir==1 ? MarketInfo(Symbol(),MODE_ASK) : MarketInfo(Symbol(),MODE_BID);
-   string cmt= "DeltaForge|TF" + IntegerToString(tf);
+   // API decisions are tagged "DF|<id>|<tf>" so the API can match the closed trade
+   // back to the decision and learn from the outcome
+   string cmt= (decisionId == "") ? "DeltaForge|TF" + IntegerToString(tf)
+                                  : "DF|" + decisionId + "|" + DF_TfName(tf);
    int ticket = OrderSend(Symbol(),type,lots,px,20,sl,tp,cmt,g_Magic,0,
                           dir==1?clrLime:clrRed);
    if(ticket > 0) {
       Print("DeltaForge MT4: Order #",ticket," ",dir==1?"BUY":"SELL",
             " Lots:",lots," SL:",sl," TP:",tp);
       PanelLastTrade(dir,lots,sl,tp);
-   } else
-      Print("DeltaForge MT4: OrderSend failed, error=",GetLastError());
+      return(true);
+   }
+   Print("DeltaForge MT4: OrderSend failed, error=",GetLastError());
+   return(false);
 }
 
 //+------------------------------------------------------------------+
@@ -689,25 +841,25 @@ void ManageTrails()
       double oSL=OrderStopLoss(),oTP=OrderTakeProfit();
       double bid=MarketInfo(Symbol(),MODE_BID);
       double ask=MarketInfo(Symbol(),MODE_ASK);
-      double atr=iATR(NULL,PERIOD_H1,InpATRPeriod,1);
+      double atr=iATR(NULL,PERIOD_H1,g_TrailAtrPeriod,1);
       double tv=MarketInfo(Symbol(),MODE_TICKVALUE);
       double ts=MarketInfo(Symbol(),MODE_TICKSIZE);
       double newSL=0;
       int digs=(int)MarketInfo(Symbol(),MODE_DIGITS);
 
       if(OrderType()==OP_BUY){
-         switch(InpTrailType){
-            case 0: newSL=bid-atr*InpATRMult; break;
-            case 1: newSL=bid*(1-InpTrailPercent/100); break;
-            case 2: newSL=(tv>0&&ts>0)?bid-InpTrailDollar/(tv/ts):bid-atr*InpATRMult; break;
+         switch(g_TrailType){
+            case 0: newSL=bid-atr*g_TrailAtrMult; break;
+            case 1: newSL=bid*(1-g_TrailPercent/100); break;
+            case 2: newSL=(tv>0&&ts>0)?bid-g_TrailDollar/(tv/ts):bid-atr*g_TrailAtrMult; break;
             case 3: { // Time-tightening
                double elapsed=((double)(TimeCurrent()-OrderOpenTime()))/3600.0;
-               double maxH=InpTrailTimeMins/60.0;
+               double maxH=g_TrailTimeMins/60.0;
                double tighten=MathMin(1.0,elapsed/MathMax(maxH,0.001));
-               newSL=bid-(atr*InpATRMult*(1.0-tighten*0.5));
+               newSL=bid-(atr*g_TrailAtrMult*(1.0-tighten*0.5));
             } break;
-            case 4: newSL=bid-atr*InpVolatilityMult; break;  // Volatility
-            default: newSL=bid-atr*InpATRMult; break;
+            case 4: newSL=bid-atr*g_VolatilityMult; break;  // Volatility
+            default: newSL=bid-atr*g_TrailAtrMult; break;
          }
          newSL=NormalizeDouble(newSL,digs);
          if(newSL>oSL&&newSL<bid){
@@ -725,18 +877,18 @@ void ManageTrails()
          }
       }
       else if(OrderType()==OP_SELL){
-         switch(InpTrailType){
-            case 0: newSL=ask+atr*InpATRMult; break;
-            case 1: newSL=ask*(1+InpTrailPercent/100); break;
-            case 2: newSL=(tv>0&&ts>0)?ask+InpTrailDollar/(tv/ts):ask+atr*InpATRMult; break;
+         switch(g_TrailType){
+            case 0: newSL=ask+atr*g_TrailAtrMult; break;
+            case 1: newSL=ask*(1+g_TrailPercent/100); break;
+            case 2: newSL=(tv>0&&ts>0)?ask+g_TrailDollar/(tv/ts):ask+atr*g_TrailAtrMult; break;
             case 3: { // Time-tightening
                double elapsed=((double)(TimeCurrent()-OrderOpenTime()))/3600.0;
-               double maxH=InpTrailTimeMins/60.0;
+               double maxH=g_TrailTimeMins/60.0;
                double tighten=MathMin(1.0,elapsed/MathMax(maxH,0.001));
-               newSL=ask+(atr*InpATRMult*(1.0-tighten*0.5));
+               newSL=ask+(atr*g_TrailAtrMult*(1.0-tighten*0.5));
             } break;
-            case 4: newSL=ask+atr*InpVolatilityMult; break;  // Volatility
-            default: newSL=ask+atr*InpATRMult; break;
+            case 4: newSL=ask+atr*g_VolatilityMult; break;  // Volatility
+            default: newSL=ask+atr*g_TrailAtrMult; break;
          }
          newSL=NormalizeDouble(newSL,digs);
          if(newSL<oSL&&newSL>ask){

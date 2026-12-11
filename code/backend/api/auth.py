@@ -183,20 +183,27 @@ class LoginRequest(BaseModel):
     password: str
 
 
+def user_from_authorization(
+    store: UserStore, secret: bytes, authorization: str | None
+) -> dict:
+    """Resolve an ``Authorization: Bearer <token>`` header to a user or raise 401."""
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(status_code=401, detail="Missing bearer token.")
+    token = authorization.split(" ", 1)[1].strip()
+    payload = verify_token(token, secret)
+    if not payload:
+        raise HTTPException(status_code=401, detail="Invalid or expired token.")
+    user = store.by_id(payload["sub"])
+    if not user:
+        raise HTTPException(status_code=401, detail="User no longer exists.")
+    return user
+
+
 def build_auth_router(store: UserStore, secret: bytes) -> APIRouter:
     router = APIRouter(prefix="/api/auth", tags=["auth"])
 
     def _current_user(authorization: str | None) -> dict:
-        if not authorization or not authorization.lower().startswith("bearer "):
-            raise HTTPException(status_code=401, detail="Missing bearer token.")
-        token = authorization.split(" ", 1)[1].strip()
-        payload = verify_token(token, secret)
-        if not payload:
-            raise HTTPException(status_code=401, detail="Invalid or expired token.")
-        user = store.by_id(payload["sub"])
-        if not user:
-            raise HTTPException(status_code=401, detail="User no longer exists.")
-        return user
+        return user_from_authorization(store, secret, authorization)
 
     @router.post("/register")
     def register(req: RegisterRequest):

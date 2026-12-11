@@ -15,6 +15,9 @@ services:
       - "8000:8000"
     environment:
       - DELTAFORGE_MODE=sandbox
+      # Key MetaTrader EAs send to /api/ea/*. Leave empty to generate and persist one
+      # (lost if the container is re-created), or set it in the environment to fix it.
+      - DELTAFORGE_EA_KEY=${DELTAFORGE_EA_KEY:-}
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]

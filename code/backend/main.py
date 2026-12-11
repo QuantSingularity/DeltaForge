@@ -25,6 +25,7 @@ from ai_models.scoring.signal_scorer import SignalScorer
 
 from .backtest.engine import BacktestEngine
 from .backtest.metrics import BacktestMetrics
+from .bridge.decision import HTF_MAP, htf_confirms
 
 # ── Internal imports (all from new subpackages) ───────────────────────
 from .core.config import ConfigManager
@@ -35,7 +36,6 @@ from .exchanges.exchange_manager import ExchangeManager
 from .notifications.notifier import Notifier
 from .risk.risk_manager import RiskManager
 from .strategies.engine import StrategyEngine
-from .strategies.indicators import _adx
 from .trading.portfolio import Portfolio
 from .trading.trade_manager import TradeManager
 
@@ -326,33 +326,8 @@ class DeltaForgeBot:
 
     # ── HTF VALIDATION ───────────────────────────────────────────────
     def _check_htf(self, symbol: str, tf: str, direction: int) -> bool:
-        htf_map = {
-            "15m": ["1h", "4h"],
-            "1h": ["4h", "1d"],
-            "4h": ["1d"],
-            "1d": [],
-        }
-        htfs = htf_map.get(tf, [])
-        if not htfs:
-            return True
-        results = []
-        for htf in htfs:
-            df = self._get_ohlcv(symbol, htf)
-            if df is None or len(df) < 50:
-                results.append(True)
-                continue
-            ema = df["close"].ewm(span=20, adjust=False).mean()
-            slope = ema.iloc[-1] - ema.iloc[-2]
-            adx, pos_di, neg_di = _adx(df)
-            adx_val = adx.iloc[-1] if not pd.isna(adx.iloc[-1]) else 0
-            htf_buy = slope > 0 and (adx_val < 20 or pos_di.iloc[-1] >= neg_di.iloc[-1])
-            htf_sell = slope < 0 and (
-                adx_val < 20 or neg_di.iloc[-1] >= pos_di.iloc[-1]
-            )
-            results.append(
-                (direction == 1 and htf_buy) or (direction == -1 and htf_sell)
-            )
-        return all(results) if self.cfg_mgr.htf_require_both else any(results)
+        dfs = {htf: self._get_ohlcv(symbol, htf) for htf in HTF_MAP.get(tf, [])}
+        return htf_confirms(dfs, tf, direction, self.cfg_mgr.htf_require_both)
 
     # ── OHLCV HELPERS ────────────────────────────────────────────────
     def _get_ohlcv(

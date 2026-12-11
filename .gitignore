@@ -33,3 +33,4 @@ frontend/dist/
 # Auth store (generated at runtime, never commit)
 code/backend/users.json
 code/backend/.auth_secret
+code/backend/.ea_key

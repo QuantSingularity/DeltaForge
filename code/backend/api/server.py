@@ -16,6 +16,16 @@ Exposes the live bot state to the React dashboard:
     POST /api/backtest               run an on-demand walk-forward backtest
     WS   /ws                         live snapshot stream (~1 Hz)
 
+MetaTrader bridge (see ``backend.bridge``):
+
+    POST /api/ea/register            EA handshake (X-DeltaForge-EA-Key)
+    POST /api/ea/heartbeat           account, positions, anomaly check
+    POST /api/ea/signal              closed bars in, trade decision out
+    POST /api/ea/trades              closed trades in (feeds online learning)
+    GET  /api/ea/status              connected EAs (public, read-only)
+    GET  /api/ea/key                 the EA key (bearer token required)
+    POST /api/ea/control             pause or resume EAs (bearer token required)
+
 Run with:  uvicorn backend.api.server:app --reload   (pythonpath = code)
 """
 
@@ -25,14 +35,16 @@ import asyncio
 import os
 from typing import List
 
+from ai_models.learning.online_learner import OnlineLearner
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from ..bridge import DecisionEngine, EABridge, build_ea_router, load_ea_key
 from ..core.config import ConfigManager
-from .auth import UserStore, _load_secret, build_auth_router
+from .auth import UserStore, _load_secret, build_auth_router, user_from_authorization
 from .feed import FeedEngine
 from .state import AppState
 
@@ -78,7 +90,19 @@ class _WSManager:
                 self._clients.remove(ws)
 
 
-def create_app() -> FastAPI:
+def create_app(
+    *,
+    ea_key: str | None = None,
+    users_path: str | None = None,
+    start_feed: bool = True,
+) -> FastAPI:
+    """
+    Build the application.
+
+    The keyword arguments exist for tests and embedding: ``ea_key`` overrides the
+    EA key, ``users_path`` the user database, and ``start_feed=False`` skips the
+    sandbox feed thread.
+    """
     cfg_mgr = ConfigManager(_CONFIG_PATH)
     cfg_mgr.load()
     config = cfg_mgr.as_dict()
@@ -97,13 +121,39 @@ def create_app() -> FastAPI:
 
     # Authentication (register / login / me). Registered before the static
     # frontend mount so the API routes always take precedence.
-    auth_store = UserStore()
+    auth_store = UserStore(users_path) if users_path else UserStore()
     auth_secret = _load_secret()
     app.include_router(build_auth_router(auth_store, auth_secret))
 
+    # MetaTrader bridge. The decision engine reuses the same strategy, scoring
+    # and risk code as the terminal bot, and shares the persisted ML weights.
+    def _live_config() -> dict:
+        cfg_mgr.check_reload()
+        return cfg_mgr.as_dict()
+
+    engine = DecisionEngine(_live_config)
+    engine.scorer.load_weights()
+    bridge = EABridge(
+        state=state,
+        config_provider=_live_config,
+        engine=engine,
+        learner=OnlineLearner(engine.scorer),
+        api_key=ea_key or load_ea_key(),
+    )
+    app.include_router(
+        build_ea_router(
+            bridge,
+            lambda authorization: user_from_authorization(
+                auth_store, auth_secret, authorization
+            ),
+        )
+    )
+    app.state.ea_bridge = bridge
+
     @app.on_event("startup")
     async def _startup():
-        feed.start()
+        if start_feed:
+            feed.start()
         # Hold a reference to the broadcaster task. Without one, the event
         # loop only keeps a weak reference and the task may be garbage
         # collected mid-flight.
@@ -111,7 +161,8 @@ def create_app() -> FastAPI:
 
     @app.on_event("shutdown")
     async def _shutdown():
-        feed.stop()
+        if start_feed:
+            feed.stop()
         task = getattr(app.state, "broadcaster_task", None)
         if task is not None:
             task.cancel()
