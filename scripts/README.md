@@ -2,6 +2,8 @@
 
 Convenience entry points. All scripts resolve the project root themselves, so
 they work from any directory. Python scripts set `PYTHONPATH=code` for you.
+Every script accepts `--help`. CI requires each script to be listed in
+[docs/CLI.md](../docs/CLI.md).
 
 | Script              | Purpose                                                                          |
 | ------------------- | -------------------------------------------------------------------------------- |

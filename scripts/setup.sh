@@ -2,6 +2,18 @@
 # DeltaForge - one-time setup: Python deps, API deps, config, and (optionally)
 # the frontend dependencies.
 set -euo pipefail
+case "${1:-}" in
+    -h | --help)
+        cat <<'EOF'
+Usage: scripts/setup.sh [-h|--help]
+
+One-time setup: install Python dependencies, create config.json if it is
+missing, and install frontend dependencies when npm is available.
+EOF
+        exit 0
+        ;;
+esac
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$PROJECT_ROOT"

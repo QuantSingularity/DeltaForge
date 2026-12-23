@@ -2,6 +2,21 @@
 # DeltaForge - full-stack development: starts the FastAPI server and the Vite
 # dev server together with hot reload. Ctrl-C stops both.
 set -euo pipefail
+case "${1:-}" in
+    -h | --help)
+        cat <<'EOF'
+Usage: scripts/dev.sh [-h|--help]
+
+Start the FastAPI server and the Vite dev server with hot reload.
+Ctrl-C stops both.
+
+Environment:
+  DELTAFORGE_PORT      API port (default: 8000)
+EOF
+        exit 0
+        ;;
+esac
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$PROJECT_ROOT"

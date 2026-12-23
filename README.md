@@ -80,7 +80,7 @@ See [docs/architecture.md](docs/architecture.md) for detail.
 | `infrastructure/terraform`    | AWS infrastructure as code (ECR, VPC, EKS, and a Secrets Manager secret)                                          |
 | `infrastructure/mql4`, `mql5` | MetaTrader Expert Advisors and their shared API bridge include; not compiled in CI, but checked by contract tests |
 | `scripts`                     | Setup, run, backtest, dev, build, test, lint, and Docker helpers                                                  |
-| `docs`                        | Architecture notes                                                                                                |
+| `docs`                        | Documentation index, architecture notes and script reference                                                      |
 | `.github`                     | CI/CD workflow and its documentation                                                                              |
 
 The `code/backend` directory also holds small backward-compatibility shims (`backtest.py`, `display.py`, `exchange_manager.py`, `risk_manager.py`, `strategies.py`, `trade_manager.py`) that re-export from the packages above.
@@ -134,7 +134,7 @@ For an automated setup:
 bash scripts/setup.sh
 ```
 
-The helper scripts are not marked executable in Git, so run them with `bash scripts/<name>.sh` (or `chmod +x scripts/*.sh` first).
+Every helper script is executable and prints its usage with `--help`, for example `./scripts/dev.sh --help`.
 
 ## Running the Stack
 
@@ -275,7 +275,7 @@ One of them (`surfaces a plain-text error body`) is marked with `it.fails` as an
 
 ## CI/CD Pipeline
 
-GitHub Actions (`.github/workflows/cicd.yml`) runs on pushes and pull requests to `main` and `develop`, and on manual dispatch. Every job after the first depends on **Code Quality Checks**, so the other three run in parallel once formatting passes.
+GitHub Actions (`.github/workflows/cicd.yml`) runs on pushes and pull requests to `main` and `develop`, and on manual dispatch. Every job after the first depends on **Code Quality Checks**, so the other five run in parallel once formatting passes.
 
 | #   | Job                         | Depends on          | What it does                                                                                                                                                                   |
 | :-- | :-------------------------- | :------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -283,18 +283,22 @@ GitHub Actions (`.github/workflows/cicd.yml`) runs on pushes and pull requests t
 | 2   | Backend Test & Build        | Code Quality Checks | Runs the backend pytest suite with coverage, builds the backend Docker image, verifies it runs as a non-root user, and smoke tests the running container against `/api/health` |
 | 3   | AI Models Test & Validation | Code Quality Checks | Byte-compiles the AI models, verifies the public API and sub-packages import cleanly, and runs their pytest suite with coverage                                                |
 | 4   | Frontend Test & Build       | Code Quality Checks | `npm ci`, ESLint, the Vitest suite with coverage, the production Vite build, and upload of the `frontend-dist` bundle                                                          |
+| 5   | Docs Validation             | Code Quality Checks | Markdown lint, internal link and anchor checks, code sample syntax, docs consistency, and advisory external links                                                              |
+| 6   | Scripts Validation          | Code Quality Checks | ShellCheck, syntax and shebang checks, executable bit, and a `--help` smoke test                                                                                               |
 
-Coverage reports (`backend-coverage-report`, `ai-models-coverage-report`, `frontend-coverage-report`) are kept for 30 days, and the build bundle for 7 days. The MQL Expert Advisors are not compiled in CI (the backend tests check them statically against the API), and Terraform, Kubernetes manifests, and shell scripts are not validated. The step-by-step breakdown of each job is in [.github/readme/README.md](.github/readme/README.md).
+Coverage reports (`backend-coverage-report`, `ai-models-coverage-report`, `frontend-coverage-report`) are kept for 30 days, and the build bundle for 7 days. The MQL Expert Advisors are not compiled in CI (the backend tests check them statically against the API), and Terraform and Kubernetes manifests are not validated. The step-by-step breakdown of each job is in [.github/readme/README.md](.github/readme/README.md).
 
 ## Documentation
 
-| Document                                             | Contents                                   |
-| :--------------------------------------------------- | :----------------------------------------- |
-| [docs/architecture.md](docs/architecture.md)         | System architecture notes                  |
-| [code/README.md](code/README.md)                     | Backend and AI models overview             |
-| [frontend/README.md](frontend/README.md)             | Frontend structure                         |
-| [infrastructure/README.md](infrastructure/README.md) | Docker, Kubernetes, Terraform, and MQL EAs |
-| [scripts/README.md](scripts/README.md)               | What each helper script does               |
+| Document                                             | Contents                                           |
+| :--------------------------------------------------- | :------------------------------------------------- |
+| [docs/README.md](docs/README.md)                     | Documentation index                                |
+| [docs/architecture.md](docs/architecture.md)         | System architecture notes                          |
+| [docs/CLI.md](docs/CLI.md)                           | Script reference, checked against `scripts/` in CI |
+| [code/README.md](code/README.md)                     | Backend and AI models overview                     |
+| [frontend/README.md](frontend/README.md)             | Frontend structure                                 |
+| [infrastructure/README.md](infrastructure/README.md) | Docker, Kubernetes, Terraform, and MQL EAs         |
+| [scripts/README.md](scripts/README.md)               | What each helper script does                       |
 
 ## Contributing
 

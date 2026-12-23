@@ -2,6 +2,18 @@
 # DeltaForge - build the dashboard for production into frontend/dist.
 # Once built, the FastAPI server serves it directly at its root.
 set -euo pipefail
+case "${1:-}" in
+    -h | --help)
+        cat <<'EOF'
+Usage: scripts/build_frontend.sh [-h|--help]
+
+Install frontend dependencies and build the dashboard into frontend/dist.
+Requires npm (Node 20+).
+EOF
+        exit 0
+        ;;
+esac
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$PROJECT_ROOT/frontend"

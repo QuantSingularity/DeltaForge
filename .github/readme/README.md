@@ -1,6 +1,6 @@
 # CI/CD Pipeline
 
-DeltaForge uses a single GitHub Actions workflow, [`cicd.yml`](../workflows/cicd.yml), to validate every change. It contains four jobs: one formatting gate followed by three jobs that run in parallel and cover the trading backend, the AI models, and the web dashboard. See the [root README](../../README.md) for the project overview.
+DeltaForge uses a single GitHub Actions workflow, [`cicd.yml`](../workflows/cicd.yml), to validate every change. It contains six jobs: one formatting gate followed by five jobs that run in parallel and cover the trading backend, the AI models, the web dashboard, the documentation, and the shell scripts. See the [root README](../../README.md) for the project overview.
 
 ## Triggers
 
@@ -17,6 +17,8 @@ flowchart LR
     cq["1. Code Quality Checks"] --> be["2. Backend Test & Build"]
     cq --> ai["3. AI Models Test & Validation"]
     cq --> fe["4. Frontend Test & Build"]
+    cq --> dv["5. Docs Validation"]
+    cq --> sv["6. Scripts Validation"]
 ```
 
 | #   | Job ID                | Display name                | Depends on     | Timeout    | Runtime              |
@@ -25,8 +27,10 @@ flowchart LR
 | 2   | `backend_test_build`  | Backend Test & Build        | `code_quality` | 45 minutes | Python 3.11, Docker  |
 | 3   | `ai_models_test`      | AI Models Test & Validation | `code_quality` | 45 minutes | Python 3.11          |
 | 4   | `frontend_test_build` | Frontend Test & Build       | `code_quality` | Default    | Node 20              |
+| 5   | `docs_validation`     | Docs Validation             | `code_quality` | 10 minutes | Python 3.11, Node 20 |
+| 6   | `scripts_validation`  | Scripts Validation          | `code_quality` | 10 minutes | Python 3.11          |
 
-If Code Quality Checks fails, none of the other three jobs start, so formatting problems fail the run before any heavy dependencies are installed.
+If Code Quality Checks fails, none of the other five jobs start, so formatting problems fail the run before any heavy dependencies are installed.
 
 ## Job 1: Code Quality Checks
 
@@ -80,6 +84,27 @@ All steps run in `frontend`.
 | Build        | Production     | `npm run build` (Vite) writes the bundle to `frontend/dist`                                                                                                  |
 | Reporting    | Artifact       | Uploads `frontend-dist` on success, kept for 7 days                                                                                                          |
 
+## Job 5: Docs Validation
+
+| Stage        | Control area        | Detail                                                                                                                             |
+| :----------- | :------------------ | :--------------------------------------------------------------------------------------------------------------------------------- |
+| Markdown     | Lint                | `markdownlint-cli2@0.24.0` over `docs/` and the root README, with line length off and a short list of inline HTML elements allowed |
+| Links        | Internal            | `lychee` 0.24.2 checks relative links and anchors offline in `docs/` and every README                                              |
+| Code samples | Syntax              | Parses `python`, `bash` and `json` blocks in `docs/` and the root README without running them                                      |
+| Consistency  | Scripts             | Every `scripts/*.sh` must be listed in `docs/CLI.md`, and every script listed there must exist                                     |
+| Consistency  | Index               | Every page under `docs/` must be linked from `docs/README.md`                                                                      |
+| Size         | Warning only        | Flags files in `docs/` larger than 5 MB                                                                                            |
+| Links        | External (advisory) | Checks external links in `docs/` and the root README; a failure does not fail the job                                              |
+
+## Job 6: Scripts Validation
+
+| Stage           | Control area    | Detail                                                                                                              |
+| :-------------- | :-------------- | :------------------------------------------------------------------------------------------------------------------ |
+| Static analysis | ShellCheck      | `shellcheck-py==0.11.0.1` on all tracked `*.sh` files; warnings and errors fail the job, info findings are advisory |
+| Static analysis | Syntax          | `bash -n` and a shebang check                                                                                       |
+| Repository      | Executable bit  | Every tracked script must be mode `100755` in Git                                                                   |
+| Runtime         | Help smoke test | Runs each script in `scripts/` with `--help`, requires a usage message, and fails if the working tree changes       |
+
 ## Artifacts
 
 | Artifact                    | Produced by                 | Contents                      | Retention |
@@ -89,11 +114,11 @@ All steps run in `frontend`.
 | `frontend-coverage-report`  | Frontend Test & Build       | `frontend/coverage/`          | 30 days   |
 | `frontend-dist`             | Frontend Test & Build       | `frontend/dist/`              | 7 days    |
 
-Coverage reports are uploaded even when tests fail, so they remain available for debugging. No step in the workflow is marked `continue-on-error`, so every failure fails its job.
+Coverage reports are uploaded even when tests fail, so they remain available for debugging. Only the advisory external link and ShellCheck style steps are marked `continue-on-error`; every other failure fails its job.
 
 ## Not Covered by CI
 
-The workflow does not compile the MQL4 and MQL5 Expert Advisors (MetaEditor is not available on the runner), although the backend test job does check them statically against the API through `test_mql_bridge_contract.py`. It also does not currently validate the Terraform configuration, the Kubernetes manifest, the Docker Compose file, the Dockerfiles other than the backend image, the shell scripts, or the documentation links and code samples.
+The workflow does not compile the MQL4 and MQL5 Expert Advisors (MetaEditor is not available on the runner), although the backend test job does check them statically against the API through `test_mql_bridge_contract.py`. It also does not currently validate the Terraform configuration, the Kubernetes manifest, the Docker Compose file, or the Dockerfiles other than the backend image.
 
 ## Reproducing the Checks Locally
 
@@ -116,4 +141,13 @@ pytest code/ai_models/tests --cov=ai_models
 
 # Job 4: frontend (from frontend)
 npm ci && npm run lint && npm run test:coverage && npm run build
+
+# Job 5: docs (from the repository root, with lychee installed)
+echo '{"config":{"MD013":false,"MD033":false}}' > /tmp/markdownlint.jsonc
+npx markdownlint-cli2@0.24.0 --config /tmp/markdownlint.jsonc "docs/**/*.md" README.md
+lychee --offline --include-fragments "docs/**/*.md" README.md
+
+# Job 6: scripts (from the repository root)
+pip install shellcheck-py==0.11.0.1
+git ls-files -z '*.sh' | xargs -0 shellcheck --severity=warning
 ```

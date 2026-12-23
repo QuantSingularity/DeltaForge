@@ -2,6 +2,21 @@
 # DeltaForge - format/lint checks for Python and the frontend.
 # Pass --fix to auto-format instead of just checking.
 set -euo pipefail
+case "${1:-}" in
+    -h | --help)
+        cat <<'EOF'
+Usage: scripts/lint.sh [-h|--help] [--fix]
+
+Check Python formatting (black) and lint the frontend if its dependencies
+are installed. Installs black and autoflake if black is missing.
+
+Options:
+  --fix                Reformat Python code with autoflake and black
+EOF
+        exit 0
+        ;;
+esac
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$PROJECT_ROOT"
