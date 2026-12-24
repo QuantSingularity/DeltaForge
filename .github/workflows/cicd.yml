@@ -801,7 +801,7 @@ jobs:
           scan() {
             local pattern=$1 hits
             shift
-            hits=$(grep -rEIin -- "$pattern" "$@" \
+            hits=$(grep -rEIin --exclude-dir=.terraform -- "$pattern" "$@" \
               | grep -v '\.example' \
               | grep -viE 'placeholder|change_?me|secret(Name|KeyRef|Ref)|:[0-9]+:\s*(#|//)' || true)
             if [ -n "$hits" ]; then
