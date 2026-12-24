@@ -275,7 +275,7 @@ One of them (`surfaces a plain-text error body`) is marked with `it.fails` as an
 
 ## CI/CD Pipeline
 
-GitHub Actions (`.github/workflows/cicd.yml`) runs on pushes and pull requests to `main` and `develop`, and on manual dispatch. Every job after the first depends on **Code Quality Checks**, so the other five run in parallel once formatting passes.
+GitHub Actions (`.github/workflows/cicd.yml`) runs on pushes and pull requests to `main` and `develop`, and on manual dispatch. Every job after the first depends on **Code Quality Checks**, so the other six run in parallel once formatting passes.
 
 | #   | Job                         | Depends on          | What it does                                                                                                                                                                   |
 | :-- | :-------------------------- | :------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -285,8 +285,9 @@ GitHub Actions (`.github/workflows/cicd.yml`) runs on pushes and pull requests t
 | 4   | Frontend Test & Build       | Code Quality Checks | `npm ci`, ESLint, the Vitest suite with coverage, the production Vite build, and upload of the `frontend-dist` bundle                                                          |
 | 5   | Docs Validation             | Code Quality Checks | Markdown lint, internal link and anchor checks, code sample syntax, docs consistency, and advisory external links                                                              |
 | 6   | Scripts Validation          | Code Quality Checks | ShellCheck, syntax and shebang checks, executable bit, and a `--help` smoke test                                                                                               |
+| 7   | Infrastructure Validation   | Code Quality Checks | Terraform, Kubernetes, Compose and Dockerfile checks, the frontend image build, and a secret scan                                                                              |
 
-Coverage reports (`backend-coverage-report`, `ai-models-coverage-report`, `frontend-coverage-report`) are kept for 30 days, and the build bundle for 7 days. The MQL Expert Advisors are not compiled in CI (the backend tests check them statically against the API), and Terraform and Kubernetes manifests are not validated. The step-by-step breakdown of each job is in [.github/readme/README.md](.github/readme/README.md).
+Coverage reports (`backend-coverage-report`, `ai-models-coverage-report`, `frontend-coverage-report`) are kept for 30 days, and the build bundle for 7 days. The MQL Expert Advisors are not compiled in CI (the backend tests check them statically against the API), and nothing is deployed: Terraform is validated without `plan` or `apply`. The step-by-step breakdown of each job is in [.github/readme/README.md](.github/readme/README.md).
 
 ## Documentation
 

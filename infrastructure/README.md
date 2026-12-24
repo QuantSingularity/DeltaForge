@@ -132,12 +132,17 @@ docker compose -f infrastructure/docker/docker-compose.yml up --build
 ### Kubernetes
 
 ```bash
-# Provide exchange credentials (never committed)
+# Creates the namespace and everything in it
+kubectl apply -f infrastructure/k8s/deltaforge.yaml
+
+# Provide exchange credentials (never committed), then restart to pick them up
 kubectl create secret generic deltaforge-secrets -n deltaforge \
   --from-literal=EXCHANGE_API_KEY=... --from-literal=EXCHANGE_API_SECRET=...
-
-kubectl apply -f infrastructure/k8s/deltaforge.yaml
+kubectl rollout restart deployment/deltaforge-backend -n deltaforge
 ```
+
+The manifest defines a second Service named `backend` because the dashboard's
+`nginx.conf` proxies to that host name, as it does under Docker Compose.
 
 ### Provisioning (Terraform)
 
