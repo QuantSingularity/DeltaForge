@@ -1,6 +1,6 @@
 # CI/CD Pipeline
 
-DeltaForge uses a single GitHub Actions workflow, [`cicd.yml`](../workflows/cicd.yml), to validate every change. It contains six jobs: one formatting gate followed by five jobs that run in parallel and cover the trading backend, the AI models, the web dashboard, the documentation, and the shell scripts. See the [root README](../../README.md) for the project overview.
+DeltaForge uses a single GitHub Actions workflow, [`cicd.yml`](../workflows/cicd.yml), to validate every change. It contains seven jobs: one formatting gate followed by six jobs that run in parallel and cover the trading backend, the AI models, the web dashboard, the documentation, the shell scripts, and the infrastructure. See the [root README](../../README.md) for the project overview.
 
 ## Triggers
 
@@ -19,18 +19,20 @@ flowchart LR
     cq --> fe["4. Frontend Test & Build"]
     cq --> dv["5. Docs Validation"]
     cq --> sv["6. Scripts Validation"]
+    cq --> iv["7. Infrastructure Validation"]
 ```
 
-| #   | Job ID                | Display name                | Depends on     | Timeout    | Runtime              |
-| :-- | :-------------------- | :-------------------------- | :------------- | :--------- | :------------------- |
-| 1   | `code_quality`        | Code Quality Checks         | None           | Default    | Python 3.11, Node 20 |
-| 2   | `backend_test_build`  | Backend Test & Build        | `code_quality` | 45 minutes | Python 3.11, Docker  |
-| 3   | `ai_models_test`      | AI Models Test & Validation | `code_quality` | 45 minutes | Python 3.11          |
-| 4   | `frontend_test_build` | Frontend Test & Build       | `code_quality` | Default    | Node 20              |
-| 5   | `docs_validation`     | Docs Validation             | `code_quality` | 10 minutes | Python 3.11, Node 20 |
-| 6   | `scripts_validation`  | Scripts Validation          | `code_quality` | 10 minutes | Python 3.11          |
+| #   | Job ID                      | Display name                | Depends on     | Timeout    | Runtime                        |
+| :-- | :-------------------------- | :-------------------------- | :------------- | :--------- | :----------------------------- |
+| 1   | `code_quality`              | Code Quality Checks         | None           | Default    | Python 3.11, Node 20           |
+| 2   | `backend_test_build`        | Backend Test & Build        | `code_quality` | 45 minutes | Python 3.11, Docker            |
+| 3   | `ai_models_test`            | AI Models Test & Validation | `code_quality` | 45 minutes | Python 3.11                    |
+| 4   | `frontend_test_build`       | Frontend Test & Build       | `code_quality` | Default    | Node 20                        |
+| 5   | `docs_validation`           | Docs Validation             | `code_quality` | 10 minutes | Python 3.11, Node 20           |
+| 6   | `scripts_validation`        | Scripts Validation          | `code_quality` | 10 minutes | Python 3.11                    |
+| 7   | `infrastructure_validation` | Infrastructure Validation   | `code_quality` | 30 minutes | Python 3.11, Terraform, Docker |
 
-If Code Quality Checks fails, none of the other five jobs start, so formatting problems fail the run before any heavy dependencies are installed.
+If Code Quality Checks fails, none of the other six jobs start, so formatting problems fail the run before any heavy dependencies are installed.
 
 ## Job 1: Code Quality Checks
 
@@ -105,6 +107,20 @@ All steps run in `frontend`.
 | Repository      | Executable bit  | Every tracked script must be mode `100755` in Git                                                                   |
 | Runtime         | Help smoke test | Runs each script in `scripts/` with `--help`, requires a usage message, and fails if the working tree changes       |
 
+## Job 7: Infrastructure Validation
+
+Python tools are pinned in `infrastructure/requirements-ci.txt`. The `kubeconform` and `hadolint` downloads are checked against SHA-256 digests.
+
+| Stage       | Control area            | Detail                                                                                                                                                                                            |
+| :---------- | :---------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Terraform   | Static checks           | Terraform 1.6.6 `fmt -check`, `init -backend=false`, `validate`, and TFLint 0.65.0; every declared variable must be used                                                                          |
+| Kubernetes  | Schemas                 | `kubeconform -strict` against the version set in `kubernetes_version` in `variables.tf`                                                                                                           |
+| Consistency | References              | Service selectors and ports, Ingress backends, the autoscaler target, ConfigMap references, the namespace, no inline secrets, and `nginx.conf` upstreams resolving in both Kubernetes and Compose |
+| YAML        | Lint                    | `yamllint` on the manifests and the Compose file                                                                                                                                                  |
+| Docker      | Compose and Dockerfiles | `docker compose config`, then `hadolint` failing on errors                                                                                                                                        |
+| Docker      | Frontend image          | Builds the image without pushing it, then runs `nginx -t` inside it                                                                                                                               |
+| Secrets     | Scan                    | Searches Terraform, Kubernetes, Docker and MQL sources for literal credentials and private keys                                                                                                   |
+
 ## Artifacts
 
 | Artifact                    | Produced by                 | Contents                      | Retention |
@@ -118,7 +134,7 @@ Coverage reports are uploaded even when tests fail, so they remain available for
 
 ## Not Covered by CI
 
-The workflow does not compile the MQL4 and MQL5 Expert Advisors (MetaEditor is not available on the runner), although the backend test job does check them statically against the API through `test_mql_bridge_contract.py`. It also does not currently validate the Terraform configuration, the Kubernetes manifest, the Docker Compose file, or the Dockerfiles other than the backend image.
+The workflow does not compile the MQL4 and MQL5 Expert Advisors (MetaEditor is not available on the runner), although the backend test job does check them statically against the API through `test_mql_bridge_contract.py`. It also does not run `terraform plan` or `apply`, which need AWS credentials, or deploy to a cluster.
 
 ## Reproducing the Checks Locally
 
@@ -150,4 +166,10 @@ lychee --offline --include-fragments "docs/**/*.md" README.md
 # Job 6: scripts (from the repository root)
 pip install shellcheck-py==0.11.0.1
 git ls-files -z '*.sh' | xargs -0 shellcheck --severity=warning
+
+# Job 7: infrastructure (from the repository root)
+terraform -chdir=infrastructure/terraform init -backend=false
+terraform -chdir=infrastructure/terraform validate
+kubeconform -strict infrastructure/k8s/
+docker compose -f infrastructure/docker/docker-compose.yml config --quiet
 ```

@@ -91,6 +91,20 @@ spec:
     - port: 8000
       targetPort: 8000
 ---
+# The dashboard's nginx.conf proxies to the host "backend" (the Compose service
+# name), and nginx will not start unless that name resolves.
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend
+  namespace: deltaforge
+spec:
+  selector:
+    app: deltaforge-backend
+  ports:
+    - port: 8000
+      targetPort: 8000
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
